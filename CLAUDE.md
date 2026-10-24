@@ -59,6 +59,9 @@ scripts. When a step fails, diagnose and fix it on your own end before involving
    log (`projects/<project>/logs/run.log`), retry once.
 2. Fix what you can: split text that exceeds a word limit into smaller parts, reload or reopen the
    page, re-run the step, patch the tool code (tell the user an MCP restart loads it).
+   StealthWriter on `/dashboard` (sidebar shows "Humanizer", account name top right) means LOGGED
+   IN (user, 2026-10-24): click "Humanizer" / open the humanizer URL, never wait for or ask for a
+   login there (`_open_humanizer_if_logged_in` in tools/stealthwriter_tool.py).
 3. Alert the user (🚨) only for what truly needs them (login, payment/subscription, a locked Word
    file), and say exactly what the page showed, never a guess from a generic error.
 

@@ -162,7 +162,41 @@ def _alert_login():
         pass
 
 
+def _open_humanizer_if_logged_in(page: Page, progress=None) -> bool:
+    """Logged in but on the dashboard (or another account page): click the sidebar
+    'Humanizer' link, else go to the humanizer URL (user, 2026-10-24: the tool
+    waited for a login on /dashboard although the account was signed in)."""
+    url = page.url or ""
+    link = page.get_by_role("link", name=re.compile(r"^\s*humanizer\s*$", re.I))
+    try:
+        has_link = link.count() > 0 and link.first.is_visible()
+    except Exception:
+        has_link = False
+    if "/dashboard" not in url and not has_link:
+        return False
+    _report(progress, f"Logged in on {url}; clicking Humanizer.")
+    try:
+        if has_link:
+            link.first.click()
+            page.wait_for_load_state("domcontentloaded", timeout=30_000)
+        if "/humanizer" not in (page.url or ""):
+            page.goto(_stealthwriter_config().get("humanizer_url", "https://stealthwriter.ai/dashboard/humanizer"),
+                      wait_until="domcontentloaded", timeout=45_000)
+    except Exception:
+        return False
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if _humanizer_ready(page):
+            return True
+        page.wait_for_timeout(500)
+    return False
+
+
 def _wait_for_login_if_needed(page: Page, progress=None):
+    if _humanizer_ready(page) or _open_humanizer_if_logged_in(page, progress):
+        save_browser_state()
+        return
+
     sign_in = page.get_by_role("link", name=re.compile(r"sign in|login|log in", re.I))
     try:
         if sign_in.count() and sign_in.first.is_visible():
@@ -171,7 +205,8 @@ def _wait_for_login_if_needed(page: Page, progress=None):
     except Exception:
         pass
 
-    if _humanizer_ready(page):
+    # Signing in from the landing page lands a logged-in account on /dashboard.
+    if _humanizer_ready(page) or _open_humanizer_if_logged_in(page, progress):
         save_browser_state()
         return
 
@@ -182,7 +217,7 @@ def _wait_for_login_if_needed(page: Page, progress=None):
     _alert_login()
     deadline = time.time() + 300
     while time.time() < deadline:
-        if _humanizer_ready(page):
+        if _humanizer_ready(page) or _open_humanizer_if_logged_in(page, progress):
             _report(progress, "StealthWriter login detected.")
             save_browser_state()
             return
