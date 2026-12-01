@@ -25,6 +25,20 @@ Every reworded sentence after StealthWriter brings AI detection back (proven: 91
    re-check. Only if still < 70 after round 2 → 🚨 alert the user. Tell the user afterwards.
 6. Report every post-humanize change to the user as old → new.
 
+## KAIRO'S HUMANIZE METHOD (user, 2026-11-27: "follow the exact methods that Kairo followed"; overrides 4 above)
+Source: `..\Research Paper Writer Bott\CLAUDE.md` "POST-HUMANIZE RULES (STRICT)" (read-only).
+- StealthWriter Ghost 5.2 Pro, Level 8. BIG chunks: ~2,000-2,500 words per run (join units), never
+  small pieces; strict run budget. Humanizing runs side by side with ChatGPT drafting (user).
+- ChatGPT's text has NO first person before humanizing. After humanizing check ONLY: first sentence
+  of each section/paragraph opens professionally; no clause squeezed between two commas; first
+  person; very awkward / unreadable / wrong-meaning (number, symbol) sentences. Everything else stays
+  EXACTLY as StealthWriter wrote it.
+- Fixes ONLY via a GREEN `stealthwriter_alternatives` option (new rounds up to 2), else the text goes
+  back into a big run. Never word-by-word or hand rewording, never a red option. Mechanical fixes stay.
+- A sentence still mostly ChatGPT's (word overlap >= 0.90 or word pairs >= 0.80) is not humanized:
+  it goes into the next big run. A failed block is never finished by hand. Captions never change.
+- Report to the user in natural language, not AUTO-FIX REPORT dumps.
+
 ## CODE LISTINGS (user, 2026-10-19; every book)
 ChatGPT's code goes to Word as a `code` block (Consolas, gray shaded box, thin border) exactly as
 written: never humanized, reworded or AI-scanned. Checked for correctness like equations.
@@ -35,6 +49,23 @@ specific SDK, API or model name, OPENAI_API_KEY ...): use generic interfaces suc
 `call_model(instructions, history, tools)` "that wraps whichever model service is used (a
 commercial API or a locally hosted model)". Tell ChatGPT this; fix any vendor mention BEFORE
 humanizing.
+
+## PERMISSIONS: NEVER WAIT SILENTLY (user, 2026-11-30; every session and agent)
+Whenever the session or any subagent needs something from the user (a Bash/command approval
+prompt, a login, a decision), post it in Nexus (`bookdev_send`) at once: exactly what is waiting
+and why. A blocked agent cannot post for itself, so the orchestrator watches for stalls (no log
+activity for ~10 min) and reports them. Subagents prefer MCP tools and plain read-only commands
+that need no approval.
+
+## NO SECTION OR CHAPTER CITATIONS AT ALL (user, 2026-11-30, from client complaints; STRICT, every book; overrides "at most one back-reference" below)
+Clients complained: "why is there a section-wise depiction in the chapter summary?", "you opened
+the 2nd chapter citing the 1st chapter sections", "in the 9th chapter you reference section 2.3".
+- Never cite another section or chapter by number ("Section 1.4.2", "Chapter 2", "see 2.3", "as in
+  1.3"), not even once. Each section stands on its own ("introduced earlier" at most).
+- Chapter Summary = plain prose summary of the chapter, NOT section by section, no section numbers.
+- No chapter opens by citing an earlier chapter's sections.
+- Tell ChatGPT this rule; strip any citation from ChatGPT's text BEFORE humanizing. Already-written
+  chapters with citations get fixed (fewest words, back up Word first).
 
 ## ZERO REPETITION, FEW SECTION REFERENCES (user, 2026-10-14 / 2026-10-23; every book)
 Nothing may repeat anything already in the book: no equation (even renamed or in another form),
@@ -64,6 +95,13 @@ scripts. When a step fails, diagnose and fix it on your own end before involving
    login there (`_open_humanizer_if_logged_in` in tools/stealthwriter_tool.py).
 3. Alert the user (🚨) only for what truly needs them (login, payment/subscription, a locked Word
    file), and say exactly what the page showed, never a guess from a generic error.
+
+## SERIOUS ISSUES: ALERT AT ONCE, IN PLAIN WORDS (user, 2026-12-01; STRICT, every session and agent)
+"Always alert me if a serious issue comes, in clear lines and words, not in symbolic or coded
+language." Any serious problem (a broken tool or browser, work stopped, quota, login, locked file)
+gets a Nexus alert immediately, even while fixing it yourself, then a follow-up when it is fixed.
+All Nexus messages use plain sentences: no unit ids (j1_r01r03), placeholder tokens, rule codes
+(SYMBOL/MEANING/G1) or symbol shorthand.
 
 ## NEXUS UPDATES: SAME BEHAVIOR EVERY SESSION (user, 2026-10-23; every book, session, PC restart)
 The user should never have to ask for status. Without being asked, send via `bookdev_send`:

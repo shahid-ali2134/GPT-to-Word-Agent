@@ -128,6 +128,20 @@ def _ensure_browser(browser_name: str = "chrome") -> Page:
     if _page and not _page.is_closed():
         return _page
 
+    # The ChatGPT tab was closed but the browser is still running: open a tab
+    # in that window instead of launching a second browser (user, 2026-10-27:
+    # one Chrome window with tabs).
+    if _context is not None:
+        try:
+            if _context.browser is None or _context.browser.is_connected():
+                _page = _context.new_page()
+                _page.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+                )
+                return _page
+        except Exception as e:
+            print(f"  [Browser] old window unusable ({e}), starting a new browser")
+
     config = _load_config()
 
     if _playwright is None:
@@ -276,6 +290,13 @@ def _wait_for_login(page: Page):
 
     if _chatgpt_is_logged_in(page):
         return  # Already logged in
+
+    # 2026-11-27: a fresh browser start rendered the session UI after the 2 s check and sent a
+    # false "login needed" alert while the user was logged in. Re-check for 20 s before alerting.
+    for _ in range(10):
+        page.wait_for_timeout(2_000)
+        if _chatgpt_is_logged_in(page):
+            return
 
     print("\n  [Browser] ChatGPT login required.")
     print("  [Browser] Please log in to ChatGPT in the browser window that just opened.")

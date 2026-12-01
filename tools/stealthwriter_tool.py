@@ -22,6 +22,60 @@ CONFIG_PATH = os.path.join(ROOT, "config.json")
 _page: Page | None = None
 last_humanizations_left: int | None = None  # read from the page before each run
 
+# SW UI 2026-11: the redesigned page posts to /api/humanize and /api/scan. A failed
+# job (e.g. 502 {"code": "AI_ERROR", "error": "Humanizer unavailable. Please try again.",
+# "requestStatus": "refunded"} while Ghost 5.2 Pro is down) only shows a 4-second toast;
+# the old tool then waited 300 s for a result. Every API reply is recorded here so a
+# failure is detected at once.
+_api_events: list[dict] = []
+_listened_pages: set[int] = set()
+
+
+def _on_api_response(resp):
+    try:
+        url = resp.url or ""
+        if "/api/humanize" not in url and "/api/scan" not in url:
+            return
+        ev = {"t": time.time(), "url": url.split("stealthwriter.ai")[-1], "status": resp.status}
+        if resp.status >= 400:
+            try:
+                body = resp.json()
+                ev.update({"code": body.get("code"), "error": body.get("error"),
+                           "requestStatus": body.get("requestStatus")})
+            except Exception:
+                pass
+        _api_events.append(ev)
+        del _api_events[:-50]
+    except Exception:
+        pass
+
+
+def _listen_api(page: Page):
+    if id(page) in _listened_pages:
+        return
+    try:
+        page.on("response", _on_api_response)
+        _listened_pages.add(id(page))
+    except Exception:
+        pass
+
+
+def _api_error_since(t0: float, path: str = "/api/humanize") -> dict | None:
+    for ev in reversed(_api_events):
+        if ev["t"] >= t0 and ev["url"].startswith(path) and ev["status"] >= 400:
+            return ev
+    return None
+
+
+def _api_ok_since(t0: float, path: str = "/api/humanize") -> bool:
+    return any(ev["t"] >= t0 and ev["url"].startswith(path) and ev["status"] < 400
+               for ev in _api_events)
+
+
+class ModelUnavailable(RuntimeError):
+    """SW UI 2026-11: StealthWriter answered 'Humanizer unavailable' (AI_ERROR) for the
+    selected model. The failed job is refunded (no credit spent)."""
+
 
 def _load_config() -> dict:
     with open(CONFIG_PATH, encoding="utf-8") as f:
@@ -47,6 +101,7 @@ def _ensure_browser(browser_name: str = "chrome") -> Page:
         _page.add_init_script(_SCROLL_LOCK_INIT_JS)
     except Exception:
         pass
+    _listen_api(_page)   # SW UI 2026-11
     return _page
 
 
@@ -193,6 +248,9 @@ def _open_humanizer_if_logged_in(page: Page, progress=None) -> bool:
 
 
 def _wait_for_login_if_needed(page: Page, progress=None):
+    # SW UI 2026-11: the logged-in dashboard has a "Sign In" link in its footer, so
+    # check for the humanizer controls BEFORE following any sign-in link.
+    page.wait_for_timeout(1_500)
     if _humanizer_ready(page) or _open_humanizer_if_logged_in(page, progress):
         save_browser_state()
         return
@@ -335,6 +393,93 @@ def _reload_humanizer(page: Page, progress=None):
     _report(progress, "StealthWriter page reloaded.")
 
 
+# ── SW UI 2026-11 helpers ────────────────────────────────────────────────────
+
+def _new_ui(page: Page) -> bool:
+    """True on the redesigned humanizer (model tabs + Level buttons)."""
+    try:
+        return page.get_by_role("tab", name=re.compile(r"Ghost\s*5\.2", re.I)).count() > 0
+    except Exception:
+        return False
+
+
+def _norm_model(name: str) -> str:
+    return re.sub(r"[^a-z0-9.]", "", (name or "").lower().replace("legacy", ""))
+
+
+def _model_on_page(page: Page) -> str | None:
+    """Name of the model the page has selected (new UI), or None."""
+    try:
+        return page.evaluate(r"""() => {
+            const t = [...document.querySelectorAll('[role=tab]')]
+                .find(e => /ghost/i.test(e.innerText || '') && e.getAttribute('aria-selected') === 'true');
+            if (t) return t.innerText.replace(/\s+/g, ' ').trim();
+            const l = [...document.querySelectorAll('button[aria-haspopup=menu]')]
+                .find(e => /ghost\s*[\d.]+\s*legacy/i.test(e.innerText || ''));
+            return l ? l.innerText.replace(/\s+/g, ' ').trim() : null;
+        }""")
+    except Exception:
+        return None
+
+
+def _select_mode_new_ui(page: Page, mode_name: str) -> bool:
+    want = _norm_model(mode_name)
+    if _norm_model(_model_on_page(page) or "") == want:
+        return True
+    if "legacy" in mode_name.lower() or re.search(r"5\.1|4\.6", mode_name):
+        ver = re.search(r"\d+\.\d+", mode_name)
+        trig = page.locator("button[aria-haspopup=menu]").filter(
+            has_text=re.compile(r"legacy", re.I)).first
+        trig.click(timeout=3_000)
+        page.wait_for_timeout(600)
+        item = page.get_by_role("menuitem").filter(
+            has_text=re.compile(re.escape(ver.group(0)) if ver else re.escape(mode_name), re.I)).first
+        item.click(timeout=3_000)
+    else:
+        tab = page.get_by_role("tab", name=re.compile(r"^\s*" + re.escape(mode_name) + r"\s*$", re.I)).first
+        tab.click(timeout=3_000)
+    page.wait_for_timeout(700)
+    return _norm_model(_model_on_page(page) or "") == want
+
+
+def _level_buttons(page: Page):
+    # The ten Level buttons: <button type=button class="... h-7 w-7 ... tabular-nums ...">N</button>
+    return page.locator("button.h-7.w-7.tabular-nums")
+
+
+def _level_on_page(page: Page) -> int | None:
+    try:
+        return page.evaluate(r"""() => {
+            for (const b of document.querySelectorAll('button.h-7.w-7.tabular-nums'))
+                if (/\bbg-background\b/.test(b.className) && /\bshadow-sm\b/.test(b.className))
+                    return parseInt(b.innerText, 10);
+            return null;
+        }""")
+    except Exception:
+        return None
+
+
+def _select_level(page: Page, level: int, progress=None):
+    """Click Level *level* (1-10) and confirm it is the active one."""
+    if not _new_ui(page):
+        return
+    for _ in range(3):
+        if _level_on_page(page) == level:
+            break
+        _level_buttons(page).filter(has_text=re.compile(rf"^\s*{level}\s*$")).first.click(timeout=3_000)
+        page.wait_for_timeout(400)
+    if _level_on_page(page) != level:
+        raise RuntimeError(f"Could not select StealthWriter Level {level} (page shows {_level_on_page(page)}).")
+    _report(progress, f"StealthWriter Level {level} confirmed on the page.")
+
+
+def _effective_mode(cfg: dict) -> str:
+    """config stealthwriter.mode (always Ghost 5.2 Pro), unless a TEMPORARY
+    stealthwriter.mode_override is set (user, 2026-11-12: Pro unavailable -> Ghost 5.1 Legacy
+    'just for now, not always')."""
+    return (cfg.get("mode_override") or "").strip() or cfg.get("mode", "Ghost 5.2 Pro")
+
+
 def _select_mode(page: Page, mode_name: str, progress=None):
     # A freshly opened page renders the model buttons a moment after the
     # textarea, so retry for a while before giving up.
@@ -363,7 +508,26 @@ def _select_mode_once(page: Page, mode_name: str, progress=None):
         except Exception:
             return False
 
-    # 1. Button-based UI (current StealthWriter design) ─────────────────────
+    # 0. SW UI 2026-11: segmented control of role="tab" (Ghost 5.2 Mini / Ghost 5.2 Pro,
+    #    aria-selected) + a "Legacy" dropdown (button[aria-haspopup=menu]) whose
+    #    menuitems are "Ghost 5.1 Legacy" / "Ghost 4.6 Legacy"; once picked, the
+    #    trigger shows that name and both tabs read aria-selected="false".
+    #    A fresh page defaults to Ghost 5.2 Mini, so the choice is confirmed on the page.
+    if _new_ui(page):
+        try:
+            ok = _select_mode_new_ui(page, mode_name)
+        except Exception:
+            ok = False
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+        if ok:
+            _report(progress, f"StealthWriter model confirmed on the page: {mode_name}.")
+            return
+        raise RuntimeError(f"Could not select StealthWriter model '{mode_name}' (new UI).")
+
+    # 1. Button-based UI (2026-10 StealthWriter design) ─────────────────────
     exact_btn = page.get_by_role("button", name=re.compile(re.escape(mode_name), re.I))
     try:
         if exact_btn.count():
@@ -684,7 +848,23 @@ def _copy_result_via_button(page: Page, original: str) -> str:
     return ""
 
 
-def _wait_for_result_and_copy(page: Page, original_text: str, timeout_sec: int, progress=None) -> str:
+def _raise_api_error(ev: dict, mode_name: str):
+    """SW UI 2026-11: turn a failed /api/humanize reply into a clear exception."""
+    code = ev.get("code") or f"HTTP {ev.get('status')}"
+    msg = ev.get("error") or ""
+    if code in ("LIMIT_REACHED", "IP_LIMIT", "FP_LIMIT"):
+        raise QuotaExhausted(f"QUOTA: StealthWriter refused the run ({code}: {msg}).")
+    if code == "MODEL_REQUIRES_UPGRADE":
+        raise RuntimeError(f"StealthWriter: {mode_name} needs a higher plan ({code}: {msg}).")
+    if code == "AI_ERROR" or re.search(r"unavailable", msg, re.I):
+        raise ModelUnavailable(
+            f"MODEL_UNAVAILABLE: {mode_name} is unavailable on StealthWriter right now "
+            f"(server: '{msg}', {code}, job {ev.get('requestStatus') or 'failed'}; no credit spent).")
+    raise RuntimeError(f"StealthWriter humanize request failed ({code}: {msg}).")
+
+
+def _wait_for_result_and_copy(page: Page, original_text: str, timeout_sec: int, progress=None,
+                              api_since: float | None = None, mode_name: str = "") -> str:
     _report(progress, "Waiting for StealthWriter to finish humanizing.")
     deadline = time.time() + timeout_sec
     last_progress = time.time()
@@ -705,6 +885,12 @@ def _wait_for_result_and_copy(page: Page, original_text: str, timeout_sec: int, 
             page.evaluate("window.scrollTo(0, 0)")
         except Exception:
             pass
+
+        # SW UI 2026-11: a failed job only flashes a toast; fail at once, never wait 300 s.
+        if api_since is not None:
+            ev = _api_error_since(api_since)
+            if ev and not _api_ok_since(ev["t"]):
+                _raise_api_error(ev, mode_name or "the selected model")
 
         # Only try to extract once the result panel is actually ready (the
         # 'Humanize More' button has appeared and humanization has stopped).
@@ -779,6 +965,10 @@ def _score_is_green(page: Page, score: int) -> bool | None:
                             || new RegExp('(^|\\\\D)' + score + '\\\\s*%').test(t))) continue;
                     let el = n.parentElement;
                     for (let k = 0; el && k < 4; k++, el = el.parentElement) {
+                        // SW UI 2026-11: score colour is a class (text-emerald-600), lab() computed
+                        const cls = (typeof el.className === 'string') ? el.className : '';
+                        if (/\\btext-(emerald|green)-\\d/.test(cls)) return [0, 160, 80];
+                        if (/\\btext-(red|rose|amber|orange|yellow)-\\d/.test(cls)) return [200, 60, 40];
                         for (const c of [getComputedStyle(el).color,
                                          getComputedStyle(el).backgroundColor,
                                          getComputedStyle(el).stroke]) {
@@ -876,32 +1066,185 @@ def _click_main_humanize(page: Page) -> bool:
         return False
 
 
-def _try_rehumanize(page: Page, original_text: str, timeout_sec: int, progress=None) -> str | None:
-    """Click ONLY the 'Humanize More' button (in the Humanized Result panel) to
-    improve a low-scoring result, and return the new result — or None on failure.
+SW_BUTTON_DEBUG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "bookdev", "sw_button_debug.txt")
+last_rehumanize_error: str = ""
 
-    Deliberately targets ONLY 'Humanize More'.  It never touches the main
-    'Humanize' button (which starts a fresh humanization and costs a credit) and
-    never falls back to the separate 'Rehumanize' button, per the requirement to
-    use only 'Humanize More' for re-runs.  If 'Humanize More' cannot be found,
-    return None so the current result is kept rather than risk the wrong button.
-    """
+# Finds the result panel's "Humanize More" re-run button (any label variant,
+# case-insensitive, text / aria-label / title) and marks it with
+# data-sw-hm="1". Never picks the input-side 'Humanize' (exact label) and never
+# 'Check for AI' / scan / copy buttons. Returns the choice and the labels of
+# the visible buttons in the result panel (whole page if no panel) for logs.
+_JS_FIND_HUMANIZE_MORE = r"""
+() => {
+    document.querySelectorAll('[data-sw-hm]').forEach(e => e.removeAttribute('data-sw-hm'));
+    const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+    const RANKS = [
+        /humani[sz]e\s*more/i,
+        /humani[sz]e\s+(it\s+)?again|more\s+human|humani[sz]e\s+further|improve\s+(human\s+)?score/i,
+        /re-?\s?humani[sz]e/i,
+    ];
+    const NEVER = /check\s*(for\s*)?ai|ai\s*check|detect|scan|copy|compare|clear|paste|upload|upgrade|pricing|buy|subscribe/i;
+    // Result panel = the smallest element holding the "Humanized Result"
+    // heading and at least one button (never the whole page with the input).
+    const BTN = 'button, [role="button"], [role="menuitem"], a';
+    // Prefer the smallest one that also holds the panel's action row (Copy /
+    // a re-run button), so a tiny heading row with one icon is not taken.
+    const ACTION = /cop(y|ied)|humani[sz]e\s*more|re-?\s?humani[sz]e|humani[sz]e\s+again/i;
+    const labelOf = b => [b.innerText, b.getAttribute('aria-label'), b.getAttribute('title')]
+        .filter(Boolean).join(' ');
+    let panelEl = null, panelAct = false;
+    for (const d of document.querySelectorAll('div, section, aside, article')) {
+        const t = d.innerText || '';
+        if (!/humani[sz]ed\s+result/i.test(t) || !d.querySelector(BTN)) continue;
+        const btns = [...d.querySelectorAll(BTN)];
+        if (d.querySelector('textarea, [contenteditable="true"]')
+                && btns.some(b => /^\s*humani[sz]e\s*$/i.test(b.innerText || ''))) continue;
+        const act = btns.some(b => ACTION.test(labelOf(b)));
+        if (!panelEl || (act && !panelAct)
+                || (act === panelAct && t.length < (panelEl.innerText || '').length)) {
+            panelEl = d; panelAct = act;
+        }
+    }
+    const panelOf = (el) => (panelEl && panelEl.contains(el) ? panelEl : null);
+    const els = [...document.querySelectorAll(BTN)];
+    const info = els.map(e => {
+        const text = norm(e.innerText || e.textContent);
+        const aria = norm(e.getAttribute('aria-label'));
+        const title = norm(e.getAttribute('title'));
+        const r = e.getBoundingClientRect();
+        const cs = getComputedStyle(e);
+        const visible = r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+        const disabled = !!(e.disabled || e.getAttribute('aria-disabled') === 'true');
+        return {e, text, aria, title, visible, disabled, panel: panelOf(e)};
+    });
+    let best = null;
+    for (const b of info) {
+        const all = [b.text, b.aria, b.title].filter(Boolean).join(' | ');
+        if (!all || all.length > 80) continue;
+        if (/^humani[sz]e$/i.test(b.text) && !b.aria && !b.title) continue;  // main button
+        if (NEVER.test(all)) continue;
+        const rank = RANKS.findIndex(re => re.test(all));
+        if (rank < 0) continue;
+        const score = rank * 10 + (b.panel ? 0 : 5) + (b.visible ? 0 : 2) + (b.disabled ? 3 : 0);
+        if (!best || score < best.score) best = {...b, rank, score, all};
+    }
+    const panels = info.map(b => b.panel).filter(Boolean);
+    const scope = info.filter(b => b.visible && (panels.length ? b.panel : true));
+    const labels = scope.map(b => {
+        const l = b.text || ('[' + (b.aria || b.title || b.e.tagName.toLowerCase()) + ']');
+        return l.slice(0, 50) + (b.disabled ? ' (disabled)' : '');
+    }).slice(0, 60);
+    if (!best) return {chosen: null, labels, panel: panels.length > 0};
+    best.e.setAttribute('data-sw-hm', '1');
+    return {chosen: {label: best.all, rank: best.rank, in_panel: !!best.panel,
+                     visible: best.visible, disabled: best.disabled},
+            labels, panel: panels.length > 0};
+}
+"""
+
+
+def _log_button_debug(found: dict | None, reason: str):
     try:
-        btn = page.get_by_role(
-            "button", name=re.compile(r"humanize\s+more", re.I)
-        ).first
-        if not btn.count():
-            # Split button with an icon: fall back to the visible label text.
-            btn = page.get_by_text(re.compile(r"^\s*Humanize More\s*$")).first
-        btn.click(force=True, timeout=2_000)
-        page.wait_for_timeout(1_500)
-        return _wait_for_result_and_copy(page, original_text, timeout_sec, progress)
+        os.makedirs(os.path.dirname(SW_BUTTON_DEBUG), exist_ok=True)
+        with open(SW_BUTTON_DEBUG, "w", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n" + reason + "\n"
+                    + json.dumps(found or {}, ensure_ascii=False, indent=1))
     except Exception:
+        pass
+
+
+def _try_rehumanize(page: Page, original_text: str, timeout_sec: int, progress=None) -> str | None:
+    """Click ONLY the result panel's 'Humanize More' button to improve a
+    low-scoring result, and return the new result, or None on failure.
+
+    It never touches the main 'Humanize' button (a fresh humanization that
+    costs a credit) and never 'Check for AI'. Label variants are matched
+    case-insensitively on text, aria-label and title, preferring a button in
+    the Humanized Result panel; a 'Rehumanize'-type label is used only when no
+    'Humanize More'-type button exists. On failure the reason and the visible
+    panel button labels go to the progress log and bookdev/sw_button_debug.txt
+    (last_rehumanize_error holds the reason).
+    """
+    global last_rehumanize_error
+    last_rehumanize_error = ""
+    try:
+        found = page.evaluate(_JS_FIND_HUMANIZE_MORE)
+    except Exception as exc:
+        found, last_rehumanize_error = None, f"button search failed ({str(exc)[:150]})"
+    if found is not None and not found.get("chosen"):
+        last_rehumanize_error = ("button not found; visible "
+                                 + ("result-panel" if found.get("panel") else "page")
+                                 + " buttons: " + (", ".join(found.get("labels") or []) or "none"))
+    if last_rehumanize_error:
+        _report(progress, f"'Humanize More': {last_rehumanize_error}")
+        _log_button_debug(found, last_rehumanize_error)
+        return None
+
+    chosen = found["chosen"]
+    _report(progress, f"'Humanize More' button found: '{chosen['label']}'"
+                      f"{'' if chosen['in_panel'] else ' (outside the result panel)'}"
+                      f"{' (hidden)' if not chosen['visible'] else ''}"
+                      f"{' (disabled)' if chosen['disabled'] else ''}.")
+    credits_before = _read_humanizations_left(page)
+    btn = page.locator('[data-sw-hm="1"]').first
+    t_hm = time.time()   # SW UI 2026-11: failed re-run detected from the API reply
+    clicked = False
+    try:
+        btn.click(force=True, timeout=3_000)
+        clicked = True
+    except Exception as exc:
+        click_err = str(exc).splitlines()[0][:150] if str(exc) else type(exc).__name__
+        try:  # hidden / covered button: dispatch the click in the page
+            clicked = bool(page.evaluate(
+                "() => { const e = document.querySelector('[data-sw-hm=\"1\"]');"
+                " if (!e) return false; e.click(); return true; }"))
+        except Exception:
+            clicked = False
+        if not clicked:
+            last_rehumanize_error = f"click on '{chosen['label']}' failed ({click_err})"
+    if not clicked:
+        last_rehumanize_error = last_rehumanize_error or f"click on '{chosen['label']}' failed"
+        _report(progress, f"'Humanize More': {last_rehumanize_error}")
+        _log_button_debug(found, last_rehumanize_error)
+        return None
+
+    page.wait_for_timeout(1_500)
+    try:
+        return _wait_for_result_and_copy(page, original_text, timeout_sec, progress, api_since=t_hm)
+    except Exception as exc:
+        now = _read_humanizations_left(page)
+        spent = (f"; humanizations left {credits_before} -> {now}"
+                 if credits_before is not None and now is not None else "")
+        last_rehumanize_error = (f"clicked '{chosen['label']}' but no new result "
+                                 f"({str(exc)[:150]}){spent}")
+        _report(progress, f"'Humanize More': {last_rehumanize_error}")
+        _log_button_debug(found, last_rehumanize_error)
         return None
 
 
 SW_DOM_DEBUG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                             "bookdev", "sw_dom_debug.html")
+
+# JS helpers for the result panel. Sentences are highlighted spans: green = high
+# human impact, red = high AI impact. Clicking one opens "Choose alternative"
+# with Option 1..3 + Original (each with a coloured dot) and "New alternatives".
+_JS_COLOR = """
+const rgbOf = (c) => { const m = (c || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?/);
+    if (!m || (m[4] !== undefined && parseFloat(m[4]) === 0)) return null; return [+m[1], +m[2], +m[3]]; };
+const hue = (el) => {
+    // SW UI 2026-11: colours are Tailwind classes rendered as lab(), which the rgb
+    // reader cannot parse: sentence spans bg-emerald-100 / bg-red-*, option dots
+    // bg-emerald-500 / bg-red-500.
+    const cls = (typeof el.className === 'string') ? el.className : '';
+    if (/\\b(bg|text)-(emerald|green)-\\d/.test(cls)) return 'green';
+    if (/\\b(bg|text)-(red|rose)-\\d/.test(cls)) return 'red';
+    for (const c of [getComputedStyle(el).backgroundColor, getComputedStyle(el).color]) {
+    const v = rgbOf(c); if (!v) continue; const [r, g, b] = v;
+    if (r > g + 40 && r > b + 20) return 'red'; if (g > r + 30 && g > b + 10) return 'green'; }
+    return null; };
+"""
+
 
 _FAIL_HINT = re.compile(r"limit|exceed|maximum|upgrade|subscription|expired|log ?in|sign ?in"
                         r"|quota|credits?|insufficient|plan", re.I)
@@ -930,14 +1273,8 @@ def _failure_snapshot(page: Page, tag: str) -> str:
 # JS helpers for the result panel. Sentences are highlighted spans: green = high
 # human impact, red = high AI impact. Clicking one opens "Choose alternative"
 # with Option 1..3 + Original (each with a coloured dot) and "New alternatives".
-_JS_COLOR = """
-const rgbOf = (c) => { const m = (c || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?/);
-    if (!m || (m[4] !== undefined && parseFloat(m[4]) === 0)) return null; return [+m[1], +m[2], +m[3]]; };
-const hue = (el) => { for (const c of [getComputedStyle(el).backgroundColor, getComputedStyle(el).color]) {
-    const v = rgbOf(c); if (!v) continue; const [r, g, b] = v;
-    if (r > g + 40 && r > b + 20) return 'red'; if (g > r + 30 && g > b + 10) return 'green'; }
-    return null; };
-"""
+# _JS_COLOR is defined once above (Tailwind class + rgb reader). A second, older rgb-only
+# definition here used to override it, so option dots (lab() colours) read as None (2026-11-27).
 
 
 def _red_sentences(page: Page) -> list[str]:
@@ -1059,8 +1396,11 @@ def sentence_alternatives(sentence: str, new_rounds: int = 0, progress=None) -> 
             page.get_by_role("button", name=re.compile(r"new alternatives", re.I)).first.click(timeout=2_000)
             page.wait_for_timeout(4_000)
             found.extend(o for o in (_read(page) or []) if o["label"] != "Original")
+        # G2 (2026-11-17): every option carries its dot color ("green" / "red" / None = not read);
+        # the MCP tool's choose= writes a GREEN pick into the blocks file (red / unknown refused)
         return {"ok": True, "options": found,
-                "note": "green = high human impact; pick one and edit the blocks file by hand"}
+                "colors_read": sum(1 for o in found if o.get("color")),
+                "note": "green = high human impact; pick a GREEN one with choose= (never by hand)"}
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"[:300], "options": found}
     finally:
@@ -1129,20 +1469,24 @@ def _humanize_text_sync(
         raise ValueError("Text is required for StealthWriter humanization.")
 
     cfg = _stealthwriter_config()
-    mode_name = mode_name or cfg.get("mode", "Ghost 5.2 Pro")
+    mode_name = mode_name or _effective_mode(cfg)   # SW UI 2026-11: temporary override
+    level = int(cfg.get("level", 8))                 # SW UI 2026-11: Level 1-10 (user: 8)
     timeout_sec = int(cfg.get("timeout_sec", 300))
     threshold = int(cfg.get("human_score_threshold", 70))
     max_rehumanize = int(cfg.get("max_rehumanize", 2))
 
     page = _ensure_browser(browser_name)
+    _listen_api(page)
     _navigate_to_humanizer(page, progress)
     _reload_humanizer(page, progress)
     left = _read_humanizations_left(page)
-    global last_humanizations_left
+    global last_humanizations_left, last_mode, last_level
     last_humanizations_left = left
     if left == 0:
         raise QuotaExhausted("QUOTA: StealthWriter shows 0 humanizations left.")
     _select_mode(page, mode_name, progress)
+    _select_level(page, level, progress)
+    last_mode, last_level = _model_on_page(page) or mode_name, _level_on_page(page)
 
     input_box = _find_humanizer_input(page, timeout_ms=10_000)
     if not input_box:
@@ -1163,8 +1507,11 @@ def _humanize_text_sync(
     # can PROVE no credit was consumed (counter readable and unchanged) — so the
     # button reliably gets pressed without ever double-charging.
     credits_before = _read_humanizations_left(page)
+    t_click = time.time()   # SW UI 2026-11: API replies after this belong to this run
 
     def _humanization_started() -> bool:
+        if _api_error_since(t_click) or _api_ok_since(t_click):
+            return True   # the server answered (an error is raised right after the loop)
         if credits_before is not None:
             now = _read_humanizations_left(page)
             if now is not None and now < credits_before:
@@ -1206,7 +1553,8 @@ def _humanize_text_sync(
     else:
         _report(progress, "Proceeding to wait for the humanized result…")
 
-    result = _wait_for_result_and_copy(page, text, timeout_sec, progress)
+    result = _wait_for_result_and_copy(page, text, timeout_sec, progress,
+                                       api_since=t_click, mode_name=mode_name)
     accepted = False
 
     global last_human_score
@@ -1235,7 +1583,8 @@ def _humanize_text_sync(
         if new_result:
             result = new_result
         else:
-            _report(progress, "'Humanize More' button not found. Checking final score.")
+            _report(progress, f"'Humanize More' failed ({last_rehumanize_error or 'no new result'}). "
+                              "Checking final score.")
             break
 
     if not accepted:
@@ -1275,8 +1624,31 @@ def humanize_text(
 ) -> str:
     """
     Humanize text through StealthWriter in a tab beside the ChatGPT tab.
+
+    SW UI 2026-11: when the model is unavailable (AI_ERROR, refunded) this fails fast
+    with ModelUnavailable ("MODEL_UNAVAILABLE: Ghost 5.2 Pro is unavailable ...").
+    Wait-and-retry mode: config stealthwriter.unavailable_wait_min > 0 retries every
+    unavailable_retry_every_min (default 5) minutes for at most that many minutes
+    (failed jobs cost no credit). Keep it under ~25 min inside an MCP call (calls that
+    send nothing for 30 min are dropped) or let the caller retry.
     """
-    return _humanize_text_sync(text, browser_name, mode_name, progress)
+    cfg = _stealthwriter_config()
+    wait_min = float(cfg.get("unavailable_wait_min", 0) or 0)
+    every_min = float(cfg.get("unavailable_retry_every_min", 5) or 5)
+    deadline = time.time() + wait_min * 60
+    while True:
+        try:
+            return _humanize_text_sync(text, browser_name, mode_name, progress)
+        except ModelUnavailable as exc:
+            if time.time() + every_min * 60 > deadline:
+                raise
+            _report(progress, f"{exc} Retrying in {every_min:g} min "
+                              f"(wait mode, until {time.strftime('%H:%M', time.localtime(deadline))}).")
+            time.sleep(every_min * 60)
+
+
+last_mode: str | None = None    # SW UI 2026-11: model / level confirmed on the page in the last run
+last_level: int | None = None
 
 
 def _read_scans_left(page: Page) -> "int | None":
@@ -1305,23 +1677,43 @@ def check_for_ai(text: str, timeout_sec: int = 90, progress=None) -> dict:
                 + _failure_snapshot(page, "check_ai")}
     _paste_text(box, page, text)
     before = _read_scans_left(page)
+    if before == 0:   # 2026-10-17: a used-up scan quota looked like a 90 s timeout
+        m = re.search(r"resets at\s*([0-9:]+\s*(?:\([^)]*\))?)", page.inner_text("body"), re.I)
+        return {"ok": False, "error": "SCAN_QUOTA: 0 'Check for AI' scans left"
+                + (f", resets at {m.group(1)}" if m else ""), "scans_left": 0}
     score_re = re.compile(r"Scanned with\s+V\d+\s+(\d{1,3})\s*%")
     # The panel keeps showing the PREVIOUS scan's score (it survives a reload) and the
     # scan counter drops at the click, before the new result arrives. So wait until the
     # old panel disappears or changes, then until it has been stable for a few seconds.
     old = score_re.search(page.inner_text("body"))
     old_txt = old.group(0) if old else None
+    # SW UI 2026-11: the Detection Score card has a "Scanner version" radiogroup (V2 / V1);
+    # the gate is V2 (config stealthwriter.scan_version). Picked when the control is shown.
+    want_ver = str(_stealthwriter_config().get("scan_version", "V2")).upper()
+    try:
+        radio = page.locator('[role=radiogroup][aria-label="Scanner version"] [role=radio]').filter(
+            has_text=re.compile(rf"^\s*{want_ver}\s*$", re.I)).first
+        if radio.count() and radio.get_attribute("aria-checked") != "true":
+            radio.click(timeout=2_000)
+            page.wait_for_timeout(500)
+    except Exception:
+        pass
+    _listen_api(page)
     btn = _find_button(page, r"check for ai", timeout_ms=10_000)
     if btn is None:
         return {"ok": False, "error": "'Check for AI' button not found"
                 + _failure_snapshot(page, "check_ai")}
-    btn.click()
     t0 = time.time()
+    btn.click()
     deadline = t0 + timeout_sec
     score = verdict = None
     changed, last, stable_since = old_txt is None, None, None
     while time.time() < deadline:
         page.wait_for_timeout(1_500)
+        ev = _api_error_since(t0, "/api/scan")
+        if ev and not _api_ok_since(ev["t"], "/api/scan"):
+            return {"ok": False, "error": f"scan failed: {ev.get('code') or ev.get('status')}: "
+                                          f"{ev.get('error') or ''}".strip()}
         body = page.inner_text("body")
         m = score_re.search(body)
         cur = m.group(0) if m else None
@@ -1340,9 +1732,11 @@ def check_for_ai(text: str, timeout_sec: int = 90, progress=None) -> dict:
     if score is None:
         return {"ok": False, "error": f"no scan result within {timeout_sec}s"
                 + _failure_snapshot(page, "check_ai")}
-    _report(progress, f"Check for AI: {score}% human ({verdict})")
+    ver = re.search(r"Scanned with\s+(V\d+)", page.inner_text("body"))
+    ver = ver.group(1) if ver else None
+    _report(progress, f"Check for AI: {score}% human ({verdict}, scanner {ver})")
     return {"ok": True, "score": score, "verdict": verdict, "words": len(text.split()),
-            "scans_left": _read_scans_left(page)}
+            "scanner": ver, "scans_left": _read_scans_left(page)}
 
 
 def open_stealthwriter_for_login(browser_name: str = "chrome", progress=None) -> str:

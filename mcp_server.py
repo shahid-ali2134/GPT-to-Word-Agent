@@ -505,10 +505,19 @@ async def validate_blocks(project: str, blocks_file: str) -> dict:
     numbered references), tables are rectangular with captions, figures have
     images, figure/table numbers continue exactly from Word's caption count, no
     leftover markdown, placeholders or ChatGPT chatter, plus grammar-smell
-    warnings. Errors must be fixed before docx_append will write."""
+    warnings. Errors must be fixed before docx_append will write.
+    AI-RISK GUARDS (ported from Kairo, 2026-11-27): the post-humanize mechanical fixes are run on
+    any humanized text that missed them (G3: hand-set text); every sentence UNCHANGED against
+    ChatGPT's original (G1) and every review flag (OPENING / COMMA / FIRST_PERSON / MEANING) is an
+    error."""
     p = _project(project)
+    guard = _ai_guard_file(_path(p, blocks_file))
     blocks = _load_blocks(_path(p, blocks_file))
     report = blk.validate_blocks(blocks)
+    report["errors"] += guard["errors"]
+    report["warnings"] += guard["warnings"]
+    if guard["post_fixes"]:
+        report["post_fixes_applied"] = guard["post_fixes"]
     doc = await _run(docx_writer.inspect, p["word_file_path"], 0)
     report["errors"] += blk.check_numbering(blocks, doc.get("next_figure_number", 1),
                                             doc.get("next_table_number", 1))
@@ -518,6 +527,7 @@ async def validate_blocks(project: str, blocks_file: str) -> dict:
 
 
 _KEEP_RE = re.compile(r"keep\s*token\s*(\d+)", re.I)
+_PROTECT_RE = blk.INLINE_RE   # book: inline math and bold/italic spans (no citations)
 
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z])")
@@ -526,17 +536,20 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z])")
 @mcp.tool()
 async def humanize_blocks(project: str, blocks_file: str, max_tokens_per_paragraph: int = 6,
                           sentence_mode: bool = False, max_words_per_run: int = 4900,
-                          auto: bool = True) -> dict:
+                          auto: bool = True, rehumanize: str = "") -> dict:
     """Humanize body paragraphs through StealthWriter, in as few runs as the
     plan's word limit allows (max_words_per_run, default 4,900; plan limit 5,000).
+    StealthWriter model = config stealthwriter.mode (Ghost 5.2 Pro) at Level stealthwriter.level
+    (8), both confirmed on the page before the run.
 
-    Inline math and bold/italic spans are swapped for KEEPTOKEN placeholders
-    first and restored afterwards, so equations are never altered. Paragraphs
-    with more than *max_tokens_per_paragraph* spans (or every one when
-    sentence_mode=True) are humanized around the math instead: runs of sentences
-    without math are sent as chunks, sentences containing math stay as they are.
-    Blocks with "humanize": false, or already humanized, are skipped. The
-    original text is kept in each block's "original" field for review.
+    Inline math and bold/italic spans are swapped for KEEPTOKEN placeholders first and restored
+    afterwards, so equations are never altered. Paragraphs with more than
+    *max_tokens_per_paragraph* spans (or every one when sentence_mode=True) are humanized sentence
+    by sentence instead: every sentence is sent in chunks with its neighbours (with its math
+    placeholders); only MOSTLY-math sentences (ai_risk.math_heavy) stay as they are.
+    Blocks with "humanize": false, or already humanized, are skipped (code, captions, headings,
+    equations and tables are never humanized). The original text is kept in each block's
+    "original" field for review.
 
     auto=True (default) diagnoses and fixes small failures itself, and lists
     what it did in `diagnosis`:
@@ -544,21 +557,81 @@ async def humanize_blocks(project: str, blocks_file: str, max_tokens_per_paragra
     - a run that errors or times out, or comes back with the wrong paragraph
       count, is retried once;
     - a paragraph whose placeholders were lost is re-sent in sentence mode, and a
-      paragraph sentence mode could not handle is re-sent whole;
-    - a paragraph in which every sentence contains math is left as written
+      paragraph sentence mode could not handle is re-sent whole; a paragraph whose
+      placeholders sentence mode lost goes once more in sentence mode inside a bigger run,
+      then is reported (never finished by hand);
+    - a paragraph in which every sentence is MOSTLY math is left as written
       (math is never humanized), marked "humanize": false and listed in
       math_only_blocks;
-    - quota exhausted: stops at once and `problems` starts with "QUOTA".
-    Whatever still fails is listed in not_humanized_blocks / problems."""
+    - quota exhausted / model unavailable: stops at once and `problems` starts with "QUOTA" /
+      "MODEL_UNAVAILABLE".
+    Whatever still fails is listed in not_humanized_blocks / problems.
+
+    AI-RISK GUARDS (ported from Kairo 2026-11-27; tools/ai_risk.py):
+    - After StealthWriter the mechanical fixes run automatically (tools/post_humanize.py: dashes,
+      contractions, British -> American) and are queued for the AUTO-FIX report as old -> new.
+    - REVIEW: `review` flags ONLY a paragraph's stacked comma opening (OPENING), a word squeezed
+      between two commas (COMMA), first/second person (FIRST_PERSON) and changed numbers/symbols
+      (MEANING). Each is fixed only with a GREEN stealthwriter_alternatives option (choose=;
+      new_rounds up to 2), else the whole unit is re-humanized (rehumanize="all", or "original"
+      for first person). Nothing else is touched.
+    - G3 NO HAND-FINISH: a block that failed is re-sent in the next pass; a leftover under ~300
+      words is joined with its neighbouring paragraphs (re-humanized too) so it rides in a bigger
+      run. Nothing is ever finished by hand from a candidate.
+    - G1 UNCHANGED: every humanized sentence is compared with ChatGPT's original (word overlap
+      >= 0.90 or word-pair overlap >= 0.80 = UNCHANGED); they are listed in `unchanged` and the
+      unit is not `ready`. Fix: call again with rehumanize="unchanged".
+    - rehumanize: "" (default) | "unchanged" (only blocks with UNCHANGED sentences, padded to a
+      >= 300-word run) | "all" (every humanized block, from its current text) | "original" (every
+      humanized block, re-run FROM ChatGPT's original text) | "3,5" (block indices). ChatGPT's
+      original always stays in "original".
+    - FIRST PERSON: ChatGPT text with first/second person is refused before any run (ask ChatGPT
+      to rewrite those sentences first)."""
+    from tools import ai_risk
+    acfg = ai_risk.cfg()
     p = _project(project)
     path = _path(p, blocks_file)
     blocks = _load_blocks(path)
+    small_run = int(acfg.get("small_run_words") or _MIN_RETRY_WORDS)
+
+    # FIRST PERSON BEFORE HUMANIZING: ChatGPT's text goes in clean, or nothing is humanized
+    from tools.post_humanize import first_person_sentences
+    fp_in = [(i, s) for i, b in enumerate(blocks)
+             if b["type"] == "body" and not b.get("humanized") and b.get("humanize") is not False
+             and not b.get("rehumanized") for s in first_person_sentences(b.get("text", ""))]
+    if fp_in:
+        return {"humanized": 0, "ok": False, "first_person_before": [
+                    {"block": i, "sentence": s} for i, s in fp_in],
+                "message": f"{len(fp_in)} sentence(s) of ChatGPT's text use first/second person. Nothing "
+                           "was humanized: ask ChatGPT to rewrite those sentences in the third person "
+                           "(or fix them in the blocks file BEFORE humanizing), then humanize."}
+
+    rehumanized: list[int] = []
+    if rehumanize.strip():
+        r = rehumanize.strip().lower()
+        if r == "unchanged":
+            sel = sorted({u["block"] for u in ai_risk.blocks_unchanged(blocks, acfg)})
+        elif r in ("all", "original"):
+            sel = [i for i, b in enumerate(blocks) if b.get("humanized") or ai_risk.never_humanized(b, acfg)]
+        else:
+            sel = [int(x) for x in re.findall(r"\d+", r)]
+        if sel:
+            sel += ai_risk.pad_small_run(blocks, sel, small_run)    # a bigger run, never a line or two
+            rehumanized = ai_risk.mark_rehumanize(blocks, sorted(set(sel)), f"rehumanize={rehumanize}")
+            if r == "original":   # a fresh run from ChatGPT's (first-person-free) text
+                for i in rehumanized:
+                    if blocks[i].get("original"):
+                        blocks[i]["text"] = blocks[i]["original"]
+            if rehumanized:
+                _save_blocks(path, blocks)
+                ai_risk.record_rehumanize(path, rehumanized, f"rehumanize={rehumanize}")
 
     modes: dict[int, str] = {}
     for i, b in enumerate(blocks):
+        # captions are NEVER humanized; code blocks are not "body"
         if b["type"] != "body" or b.get("humanized") or b.get("humanize") is False:
             continue
-        n_spans = len(blk.INLINE_RE.findall(b["text"]))
+        n_spans = sum(1 for m in blk.INLINE_RE.finditer(b["text"]) if not ai_risk.is_etal_span(m.group(0)))
         modes[i] = "sentences" if sentence_mode or n_spans > max_tokens_per_paragraph else "whole"
     if not modes:
         return {"humanized": 0, "message": "No eligible body paragraphs."}
@@ -566,58 +639,123 @@ async def humanize_blocks(project: str, blocks_file: str, max_tokens_per_paragra
     tried: dict[int, set] = {i: set() for i in modes}
     diagnosis, problems, math_only = [], [], []
     done, runs, all_spans = 0, 0, {}
-    for _pass in range(2 if auto else 1):
-        todo = {i: m for i, m in modes.items()
-                if not blocks[i].get("humanized") and m not in tried[i]}
+    _done = lambda i: blocks[i].get("humanized")
+    lost_sent: set = set()
+    # pass 1: whole (or sentences); pass 2: the other mode; pass 3: a block whose placeholders
+    # sentence mode lost goes once more in sentence mode inside a BIGGER run ("sentences_big");
+    # still lost -> reported as not humanized (G3: never finished by hand)
+    for _pass in range(3 if auto else 1):
+        todo = {i: m for i, m in modes.items() if not _done(i) and m not in tried[i]}
         if not todo:
             break
-        if _pass > 0:
-            # User's rule: never spend a whole StealthWriter run on a line or two.
-            # Small leftovers keep their first-pass humanized text in
-            # "humanized_candidate" for the writer to finish by hand.
-            words = sum(len(blocks[i]["text"].split()) for i in todo)
-            if words < _MIN_RETRY_WORDS:
-                diagnosis.append(f"blocks {sorted(todo)}: only {words} words left -> no extra run; "
-                                 "finish by hand from humanized_candidate")
-                for i in todo:
-                    blocks[i]["needs_manual_finish"] = True
+        # User's rule: never spend a whole StealthWriter run on a line or two. G3: and NEVER finish
+        # a failed block by hand: a small leftover is joined with its neighbouring paragraphs,
+        # which are re-humanized too.
+        min_run = small_run * (2 if "sentences_big" in todo.values() else 1)
+        words = sum(len((blocks[i].get(ai_risk.hkey(blocks[i]) or "text") or "").split()) for i in todo)
+        if words < min_run:
+            extra = ai_risk.mark_rehumanize(blocks, ai_risk.pad_small_run(blocks, list(todo), min_run),
+                                            "G3: joined a small leftover run")
+            if extra:
+                for i in extra:
+                    todo[i] = modes[i] = "whole"
+                    tried.setdefault(i, set())
+                rehumanized += extra
                 _save_blocks(path, blocks)
-                break
+                ai_risk.record_rehumanize(path, extra, "G3: joined a small leftover run")
+                diagnosis.append(f"blocks {sorted(set(todo) - set(extra))}: only {words} words -> joined "
+                                 f"with neighbouring paragraphs {extra} into one bigger run (never "
+                                 "finished by hand)")
+            elif _pass > 0:
+                diagnosis.append(f"blocks {sorted(todo)}: only {words} words left and no neighbouring "
+                                 "paragraph to join -> retried alone (never finished by hand)")
         res = await _humanize_pass(p, path, blocks, todo, max_words_per_run, auto,
                                    diagnosis, problems)
         done += res["done"]
         runs += res["runs"]
         all_spans.update(res["spans"])
+        lost_sent |= res["lost"]
         for i, m in todo.items():
             tried[i].add(m)
         if res["quota"] or not auto:
             break
         for i, m in todo.items():
-            if blocks[i].get("humanized"):
+            if _done(i):
                 continue
+            if m == "sentences_big":
+                continue      # reported below as not humanized (never finished by hand)
             other = "sentences" if m == "whole" else "whole"
-            if other not in tried[i]:
+            if other not in tried[i] and _pass < 1:
                 why = ("placeholders lost or run failed" if m == "whole"
-                       else "no math-free sentence to send or run failed")
+                       else "no sentence to send or run failed")
                 diagnosis.append(f"block {i}: {m} mode failed ({why}) -> retrying in {other} mode")
                 modes[i] = other
+            elif i in res["lost"] and "sentences_big" not in tried[i]:
+                diagnosis.append(f"block {i}: sentence mode lost math placeholders -> retrying "
+                                 "in sentence mode inside a bigger run (never finished by hand)")
+                modes[i] = "sentences_big"
+    for i in sorted(lost_sent):
+        if not _done(i):
+            problems.append(f"block {i}: StealthWriter lost math placeholders in every retry "
+                            "(whole / sentence mode / bigger sentence-mode run) -> NOT humanized (G3: never "
+                            "finished by hand); it rides in the next big humanize run")
 
-    if auto and not any(pr.startswith("QUOTA") for pr in problems):
+    if auto and not any(pr.startswith(("QUOTA", "MODEL_UNAVAILABLE")) for pr in problems):
         for i in modes:
             b = blocks[i]
-            if b.get("humanized"):
+            if b.get("humanized") or b["type"] != "body":
                 continue
-            text = blk.INLINE_RE.sub("KEEPTOKEN", b["text"])
-            if all("KEEPTOKEN" in s for s in _SENTENCE_SPLIT_RE.split(text)):
+            # only MOSTLY-math sentences count (ai_risk.math_heavy)
+            sents = ai_risk.split_sentences(b["text"])
+            if sents and all(ai_risk.math_heavy(s, acfg) for s in sents):
                 b["humanize"] = False
-                b["humanize_note"] = "every sentence contains math; kept as written"
+                b["humanize_note"] = ai_risk.MATH_ONLY_NOTE + " (mostly math); kept as written"
                 math_only.append(i)
         if math_only:
-            diagnosis.append(f"blocks {math_only}: every sentence contains math -> kept as written")
+            diagnosis.append(f"blocks {math_only}: every sentence is mostly math -> kept as written")
             _save_blocks(path, blocks)
 
+    # AUTO-FIX after StealthWriter (mechanical edits only) + AUTO-DIAGNOSE meaning problems
+    post_changes, post_problems = _post_fix_blocks(blocks)
+    if post_changes or post_problems:
+        _save_blocks(path, blocks)
+    if post_changes:
+        diagnosis.append(f"after StealthWriter: {len(post_changes)} mechanical fix(es)")
+        _note_fixes(f"{blocks_file} after humanize", post_changes)
+    if post_problems:
+        problems += post_problems
+        _alert("Humanized text needs a meaning fix", [blocks_file] + post_problems[:6] +
+               ["Fix only with a GREEN stealthwriter_alternatives option (choose=), new alternatives "
+                "up to 2 times, else re-humanize the whole unit. Never by hand."])
     not_humanized = [i for i, b in enumerate(blocks) if b["type"] == "body"
                      and not b.get("humanized") and b.get("humanize") is not False]
+    # G1 UNCHANGED: sentences StealthWriter left as ChatGPT wrote them
+    unchanged = ai_risk.blocks_unchanged(blocks, acfg)
+    accepted_unchanged = []
+    for u in unchanged:   # after two bigger re-runs a sentence that still will not change is accepted, noted
+        b = blocks[u["block"]]
+        if int(b.get("rehumanized") or 0) >= 2:
+            b.setdefault("unchanged_accepted", []).append(u["sentence"])
+            accepted_unchanged.append(u)
+    if accepted_unchanged:
+        _save_blocks(path, blocks)
+        unchanged = [u for u in unchanged if u not in accepted_unchanged]
+        _note_fixes(f"{blocks_file} sentence kept after two re-runs", [
+            f"block {u['block']}: {u['sentence'][:120]} (StealthWriter would not change it in two "
+            "bigger runs; accepted with this note)" for u in accepted_unchanged[:4]])
+    if unchanged:
+        problems += [f"UNCHANGED block {u['block']} (unigram {u['unigram']}, bigram {u['bigram']}): "
+                     f"{u['sentence'][:120]}" for u in unchanged]
+        diagnosis.append(f"G1: {len(unchanged)} sentence(s) UNCHANGED against ChatGPT's text -> the unit "
+                         "is not ready: humanize_blocks(rehumanize=\"unchanged\")")
+    # POST-HUMANIZE REVIEW: only openings, squeezed commas, first person, meaning
+    review = ai_risk.review_flags(blocks)
+    first_person = [f for f in review if f["kind"] == "FIRST_PERSON"]
+    if review:
+        diagnosis.append(f"review: {len(review)} flag(s) ({', '.join(sorted({f['kind'] for f in review}))}) "
+                         "-> GREEN alternatives only (choose=, new_rounds up to 2), else rehumanize=\"all\"")
+    if rehumanized:
+        diagnosis.append(f"re-humanized blocks {sorted(set(rehumanized))} (ChatGPT's original kept)")
     _note_fixes(f"{blocks_file} humanize", diagnosis)
     if any(pr.startswith("QUOTA") for pr in problems):
         _alert("StealthWriter quota used up", [f"{blocks_file}: humanizing stopped.",
@@ -638,8 +776,57 @@ async def humanize_blocks(project: str, blocks_file: str, max_tokens_per_paragra
             "math_only_blocks": math_only,
             "kept_original_blocks": [i for i in modes if i in not_humanized],
             "not_humanized_blocks": not_humanized,
+            "unchanged": unchanged, "first_person": first_person, "review": review,
+            "rehumanized_blocks": sorted(set(rehumanized)),
+            "ready": not unchanged and not not_humanized and not review,
             "spans": all_spans if problems else {},
             "validation": blk.validate_blocks(blocks)}
+
+
+def _post_fix_blocks(blocks: list) -> tuple[list, list]:
+    """Mechanical post-humanize fixes (dashes, contractions, American spelling) + meaning diagnosis
+    (numbers, symbols) on every humanized body text that has not had them yet. G3: it ALWAYS runs,
+    also on text a session set by hand (validate_blocks calls it)."""
+    from tools.post_humanize import fix as _post_fix
+    changes, problems = [], []
+    for i, b in enumerate(blocks):
+        if b.get("type") == "body" and b.get("humanized") and not b.get("post_fixed"):
+            new, ch, pr = _post_fix(b["text"], b.get("original", ""))
+            if ch:
+                b["text"] = new
+                changes += [f"block {i}: {c}" for c in ch]
+            problems += [f"block {i}: {x}" for x in pr]
+            b["post_fixed"] = True
+    return changes, problems
+
+
+def _ai_guard_file(path: str) -> dict:
+    """G1 + G3 + review on a blocks file (validate_blocks): runs the post-humanize fixes that never
+    ran (hand-set text) and lists UNCHANGED sentences and review flags as errors."""
+    from tools import ai_risk
+    blocks = _load_blocks(path)
+    changes, problems = _post_fix_blocks(blocks)
+    if changes or problems:
+        _save_blocks(path, blocks)
+        if changes:
+            _note_fixes(f"{os.path.basename(path)} post-humanize fixes (were missing)", changes)
+    errors = [f"block {u['block']}: UNCHANGED against ChatGPT's text (unigram {u['unigram']}, "
+              f"bigram {u['bigram']}): {u['sentence'][:110]} -> humanize_blocks(rehumanize=\"unchanged\") "
+              "or a GREEN alternative (stealthwriter_alternatives choose=)"
+              for u in ai_risk.blocks_unchanged(blocks)]
+    warnings = [f"block {i}: was finished by hand (needs_manual_finish); G1 checked it"
+                for i, b in enumerate(blocks) if b.get("needs_manual_finish")]
+    # the post-humanize review flags exactly: OPENING, COMMA, FIRST_PERSON, MEANING
+    for f in ai_risk.review_flags(blocks):
+        line = (f"block {f['block']}: {f['kind']}: {f['why']}" + (f": {f['sentence'][:110]}" if f["sentence"] else "")
+                + " -> GREEN alternative (stealthwriter_alternatives choose=, new_rounds up to 2), "
+                "else the whole unit: humanize_blocks(rehumanize="
+                + ("\"original\")" if f["kind"] == "FIRST_PERSON" else "\"all\")"))
+        if f["kind"] == "OPENING" and int(blocks[f["block"]].get("rehumanized") or 0) >= 2:
+            warnings.append(line + " [kept after two re-runs]")
+        else:
+            errors.append(line)
+    return {"errors": errors, "warnings": warnings + problems, "post_fixes": changes}
 
 
 _MAX_TOKEN_REPAIRS = 2
@@ -683,30 +870,46 @@ def _repair_tokens(sent: str, got: str, expected: list[int]):
     return re.sub(r"[ \t]{2,}", " ", text), notes
 
 
+def _save_lost_placeholders(path: str, block: int, mode: str, sent: str, got: str):
+    """Keep what was sent and what StealthWriter returned when placeholders were lost."""
+    try:
+        with open(path.replace(".json", "") + ".lost_placeholders.txt", "a", encoding="utf-8") as f:
+            f.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} block {block} ({mode})\nSENT: {sent}\n"
+                    f"GOT:  {got}\n\n")
+    except Exception:
+        pass
+
+
 async def _humanize_pass(p, path, blocks, modes, max_words_per_run, auto, diagnosis, problems):
-    """One humanize pass over the blocks in *modes* ({index: "whole"|"sentences"})."""
+    """One humanize pass over the blocks in *modes* ({index: "whole"|"sentences"|"sentences_big"})."""
     # plans[i] = list of segments [protected_text, target_index_or_None]
     plans: dict[int, list] = {}
     locals_: dict[int, dict] = {}
     protected, spans = [], []
-    for i, mode in modes.items():
+    from tools import ai_risk
+    for i, mode in sorted(modes.items()):   # book order (neighbours padded in by G3 stay in place)
         local: dict[int, str] = {}
 
         def repl(m):
+            if ai_risk.is_etal_span(m.group(0)):   # plain "et al." for StealthWriter (markup restored)
+                return ai_risk.plain_etal(m.group(0))
             idx = len(spans)
             spans.append(m.group(0))
             local[idx] = m.group(0)
             return f"KEEPTOKEN{idx}"
 
-        text = blk.INLINE_RE.sub(repl, blocks[i]["text"])
+        text = _PROTECT_RE.sub(repl, blocks[i][ai_risk.hkey(blocks[i]) or "text"])
         locals_[i] = local
         if mode == "whole":
             plans[i] = [[text, len(protected)]]
             protected.append(text)
             continue
+        # SENTENCE MODE (Kairo 2026-11-17): every sentence goes to StealthWriter with its math
+        # placeholders, joined with its neighbours into one chunk; only a MOSTLY-math sentence
+        # (ai_risk.math_heavy: symbol definitions) stays as ChatGPT wrote it.
         segs, run = [], []
         for s in _SENTENCE_SPLIT_RE.split(text):
-            if "KEEPTOKEN" in s:
+            if ai_risk.math_heavy(_KEEP_RE.sub(lambda m: spans[int(m.group(1))], s)):
                 if run:
                     segs.append([" ".join(run), len(protected)])
                     protected.append(" ".join(run))
@@ -720,7 +923,7 @@ async def _humanize_pass(p, path, blocks, modes, max_words_per_run, auto, diagno
         if any(t is not None for _, t in segs):
             plans[i] = segs
 
-    result = {"done": 0, "runs": 0, "quota": False,
+    result = {"done": 0, "runs": 0, "quota": False, "lost": set(),
               "spans": {f"KEEPTOKEN{i}": s for i, s in enumerate(spans)}}
     if not protected:
         return result
@@ -739,6 +942,8 @@ async def _humanize_pass(p, path, blocks, modes, max_words_per_run, auto, diagno
     result["runs"] = len(batches)
 
     paras: list = [None] * len(protected)
+    _sw = _config().get("stealthwriter") or {}
+    run_model = _sw.get("mode_override") or ""   # replaced by the model confirmed on the page
     for n, batch in enumerate(batches, 1):
         joined = "\n\n".join(protected[k] for k in batch)
 
@@ -759,6 +964,14 @@ async def _humanize_pass(p, path, blocks, modes, max_words_per_run, auto, diagno
                 if "QUOTA" in msg:
                     problems.append(f"QUOTA: {msg}")
                     result["quota"] = True
+                    break
+                if "MODEL_UNAVAILABLE" in msg:   # SW UI 2026-11: model down, stop (no retry)
+                    problems.append(msg)
+                    result["quota"] = True   # same stop path as a used-up quota
+                    _alert("StealthWriter model unavailable", [f"{msg[:300]}",
+                           "Nothing was humanized and no credit was spent. The user decides: "
+                           "wait (config stealthwriter.unavailable_wait_min) or a temporary "
+                           "stealthwriter.mode_override."])
                     break
                 if not last:
                     diagnosis.append(f"run {n}: {type(e).__name__}: {msg[:150]} -> reloading and retrying")
@@ -786,6 +999,9 @@ async def _humanize_pass(p, path, blocks, modes, max_words_per_run, auto, diagno
             try:
                 from tools import stealthwriter_tool
                 sc = stealthwriter_tool.last_human_score
+                run_model = stealthwriter_tool.last_mode or run_model
+                diagnosis.append(f"run {n}: model {stealthwriter_tool.last_mode}, "   # SW UI 2026-11
+                                 f"level {stealthwriter_tool.last_level}")
                 diagnosis.append(f"run {n}: human score {sc}%" if sc is not None else
                                  f"run {n}: human score could not be read (page text saved to "
                                  "bookdev/sw_score_debug.txt)")
@@ -799,7 +1015,7 @@ async def _humanize_pass(p, path, blocks, modes, max_words_per_run, auto, diagno
     for i, segs in plans.items():
         if any(t is not None and paras[t] is None for _, t in segs):
             continue
-        whole = len(segs) == 1 and segs[0][1] is not None
+        whole = modes[i] == "whole"
         if whole:
             para = paras[segs[0][1]]
             found = [int(n) for n in _KEEP_RE.findall(para)]
@@ -808,11 +1024,12 @@ async def _humanize_pass(p, path, blocks, modes, max_words_per_run, auto, diagno
                 # where StealthWriter only dropped or doubled a formula or two.
                 fixed = _repair_tokens(segs[0][0], para, sorted(locals_[i]))
                 if fixed is None:
-                    # Keep StealthWriter's text (formulas shown as their LaTeX) so the
-                    # paragraph can be finished by hand instead of re-humanized.
-                    blocks[i]["humanized_candidate"] = _KEEP_RE.sub(
-                        lambda m: spans[int(m.group(1))] if int(m.group(1)) < len(spans)
-                        else "[MISSING FORMULA]", para)
+                    # G3: NO HAND-FINISH. The block goes into the next, bigger run instead of a
+                    # "humanized_candidate" finished by hand.
+                    blocks[i].pop("humanized_candidate", None)
+                    _save_lost_placeholders(path, i, "whole", segs[0][0], para)
+                    diagnosis.append(f"block {i}: placeholders lost -> re-sent in the next bigger run "
+                                     "(never finished by hand)")
                     continue
                 para, notes = fixed
                 blocks[i]["math_repaired"] = notes
@@ -820,11 +1037,46 @@ async def _humanize_pass(p, path, blocks, modes, max_words_per_run, auto, diagno
                                  f"placeholder(s) -> repaired in place, no re-run ({'; '.join(notes)})")
             new_text = restore(para)
         else:
-            # chunks carry no placeholders; math sentences are restored as-is
-            new_text = " ".join(restore(paras[t]) if t is not None else restore(s) for s, t in segs)
-        blocks[i]["original"] = blocks[i]["text"]
+            # sentence mode sends math sentences with their placeholders: every segment must bring
+            # its placeholders back (repaired like whole mode, else the block failed: G3)
+            outs, notes_all, failed = [], [], False
+            for s, t in segs:
+                if t is None:
+                    outs.append(s)
+                    continue
+                got = paras[t]
+                want = sorted(int(n) for n in _KEEP_RE.findall(s))
+                if sorted(int(n) for n in _KEEP_RE.findall(got)) != want:
+                    fixed = _repair_tokens(s, got, want)
+                    if fixed is None:
+                        _save_lost_placeholders(path, i, "sentences", s, got)
+                        failed = True
+                        break
+                    got, notes = fixed
+                    notes_all += notes
+                outs.append(got)
+            if failed:
+                result["lost"].add(i)
+                diagnosis.append(f"block {i}: sentence mode lost math placeholders -> not written "
+                                 "(never finished by hand)")
+                continue
+            if notes_all:
+                blocks[i]["math_repaired"] = notes_all
+                diagnosis.append(f"block {i}: StealthWriter changed {len(notes_all)} placeholder(s) in "
+                                 f"sentence mode -> repaired in place ({'; '.join(notes_all)})")
+            new_text = " ".join(restore(x) for x in outs)
+            kept = [restore(s) for s, t in segs if t is None]
+            blocks[i].pop("kept_sentences", None)
+            if kept:   # MOSTLY-math sentences sentence mode left as written (math is never humanized)
+                blocks[i]["kept_sentences"] = kept
+        new_text = ai_risk.restore_etal(new_text, blocks[i][ai_risk.hkey(blocks[i]) or "text"])
+        if run_model:
+            blocks[i]["sw_model"] = run_model
+        # ChatGPT's original is kept across re-runs (rehumanize sends the current text again)
+        blocks[i].setdefault("original", blocks[i]["text"])
         blocks[i]["text"] = new_text
         blocks[i]["humanized"] = True
+        blocks[i].pop("needs_manual_finish", None)
         result["done"] += 1
 
     _save_blocks(path, blocks)
@@ -916,20 +1168,127 @@ async def stealthwriter_check_ai(project: str, blocks_file: str = "", text: str 
 
 
 @mcp.tool()
-async def stealthwriter_alternatives(project: str, sentence: str, new_rounds: int = 0) -> dict:
+async def stealthwriter_alternatives(project: str, sentence: str, new_rounds: int = 0,
+                                     blocks_file: str = "", block: int = -1, choose: str = "") -> dict:
     """StealthWriter's free sentence alternatives for ONE sentence of the last
     humanized result (still on the page right after humanize_blocks). Use it only
-    for a sentence whose meaning or symbols came out wrong (user's rule), never
-    for every red sentence. new_rounds: extra 'New alternatives' clicks, max 2.
-    Returns the options with their green/red dot; nothing is selected on the page,
-    so write the chosen wording into the blocks file yourself. Costs no credit."""
+    for a flagged sentence (review: OPENING / COMMA / FIRST_PERSON / MEANING, or SYMBOL /
+    UNREADABLE), never for every red sentence. new_rounds: extra 'New alternatives' clicks, max 2.
+    Returns the options with their green/red dot (each option's `color`). Costs no credit.
+
+    ALTERNATIVES GUARD (G2, ported from Kairo 2026-11-27):
+    - choose="Option 2" (a label, or its 1-based index among the options read last) with
+      blocks_file + block writes that option into the blocks file in place of *sentence* and logs
+      it in the block's "alt_choices". *sentence* may be the page form (KEEPTOKEN placeholders) or
+      the real form from the blocks file: placeholders are mapped to the block's real inline math,
+      and the written sentence must keep every number and math span of the old one exactly once.
+      Choosing does not touch the page: it uses the options read by the previous call for the same
+      sentence (kept in bookdev/sw_alt_cache.json, so choose= also works from work/mcp_cli.py).
+    - Refused: a RED option, an option whose color could not be read, first person, a word
+      squeezed between two commas, a pick that leaves the sentence UNCHANGED against ChatGPT's
+      original (G1) or changes numbers/symbols, and more than 1 pick per paragraph or ~15% of the
+      unit's sentences: then `rehumanize` is true and the region goes into a bigger
+      humanize_blocks(rehumanize=...) run instead.
+    Never write an alternative into the blocks file by hand; then re-scan (stealthwriter_check_ai)."""
     p = _project(project)
+    from tools import ai_risk
+    key = re.sub(r"\s+", " ", sentence.strip())
+    cache = _alt_cache_load()
+
+    if choose:
+        opts = cache.get(_alt_key(project, key))
+        page_key = key
+        if not opts and blocks_file and block >= 0:
+            # sentence passed in its real form ($x$) while the options were read for the page
+            # form (KEEPTOKEN placeholders): find the cached page sentence that maps onto it
+            try:
+                bt = _load_blocks(_path(p, blocks_file))[block]
+                btext = bt.get(ai_risk.hkey(bt) or "text", "")
+            except Exception:
+                btext = ""
+            for ck, o2 in cache.items():
+                proj, _, k2 = ck.partition("\x1f")
+                if proj != project or not _KEEP_RE.search(k2):
+                    continue
+                rp = ai_risk.resolve_placeholders(btext, k2, "", protect=_PROTECT_RE, keep=_KEEP_RE)
+                if rp["ok"] and re.sub(r"\s+", " ", rp["sentence"]) == key:
+                    opts, page_key = o2, k2
+                    break
+        if not opts:
+            return {"ok": False, "error": "no alternatives read for this sentence yet: call without "
+                                          "choose first"}
+        c = choose.strip()
+        pick = next((o for o in opts if (o.get("label") or "").lower() == c.lower()), None)
+        if pick is None and c.isdigit() and 1 <= int(c) <= len(opts):
+            pick = opts[int(c) - 1]
+        if pick is None or pick.get("label") == "Original":
+            return {"ok": False, "error": f"no option {choose!r} (or it is the Original)",
+                    "options": opts}
+        if not blocks_file or block < 0:
+            return {"ok": False, "error": "choose needs blocks_file and block"}
+        path = _path(p, blocks_file)
+        blocks = _load_blocks(path)
+        from tools.post_humanize import fix as _post_fix
+        # KEEPTOKEN placeholders (page) -> the block's real inline math, same protection as
+        # humanize_blocks; the written sentence is verified (marker_problems)
+        orig_opt = next((o for o in opts if o.get("label") == "Original"), {})
+        page_sentence = page_key if _KEEP_RE.search(page_key) else (orig_opt.get("text") or "")
+        res = ai_risk.apply_alternative(blocks, block, sentence, pick, post_fix=_post_fix,
+                                        page_sentence=page_sentence, protect=_PROTECT_RE, keep=_KEEP_RE)
+        if not res["ok"]:
+            if res.get("rehumanize"):
+                _note_fixes(f"{blocks_file} alternatives", [f"block {block}: {res['reason']}"])
+            return dict(res, chosen=pick)
+        _save_blocks(path, blocks)
+        _note_fixes(f"{blocks_file} alternative (block {block})",
+                    [f"{res['old']} -> {res['new']} ({pick.get('label')}, {pick.get('color')})"])
+        return dict(res, chosen=pick, next="report old -> new to the user, then re-scan with "
+                                           "stealthwriter_check_ai(blocks_file=...)")
 
     def work():
         from tools.stealthwriter_tool import sentence_alternatives
         return sentence_alternatives(sentence, new_rounds, progress=lambda m: _log(p, m))
 
-    return await _run(work)
+    res = await _run(work)
+    opts = [o for o in (res.get("options") or []) if isinstance(o, dict)]
+    if opts:
+        cache[_alt_key(project, key)] = opts
+        _alt_cache_save(cache)
+        for o in opts:
+            o["allowed"] = o.get("label") != "Original" and o.get("color") == "green"
+        if not any(o.get("color") for o in opts):
+            res["colors_read"] = False
+            res["guard_note"] = ("StealthWriter's option colors could not be read (the dot has no "
+                                 "green/red class or color), so no option can be proven green and "
+                                 "choose= refuses all: re-humanize the region instead")
+    return res
+
+
+# (project, sentence) -> options read last (G2 choose=). Kept in a file so a choose= call from
+# another process (work/mcp_cli.py, or after an MCP restart) finds the options the MCP read.
+_ALT_CACHE_PATH = os.path.join(ROOT, "bookdev", "sw_alt_cache.json")
+
+
+def _alt_key(project: str, sentence: str) -> str:
+    return f"{project}\x1f{sentence}"
+
+
+def _alt_cache_load() -> dict:
+    try:
+        with open(_ALT_CACHE_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _alt_cache_save(cache: dict):
+    try:
+        os.makedirs(os.path.dirname(_ALT_CACHE_PATH), exist_ok=True)
+        items = list(cache.items())[-200:]   # the last 200 sentences are plenty
+        with open(_ALT_CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(dict(items), f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        print(f"alt cache save failed: {e}", file=sys.stderr)
 
 
 # ── Word ──────────────────────────────────────────────────────────────────────
