@@ -536,9 +536,13 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z])")
 @mcp.tool()
 async def humanize_blocks(project: str, blocks_file: str, max_tokens_per_paragraph: int = 6,
                           sentence_mode: bool = False, max_words_per_run: int = 4900,
-                          auto: bool = True, rehumanize: str = "") -> dict:
+                          auto: bool = True, rehumanize: str = "", single_pass: bool = False) -> dict:
     """Humanize body paragraphs through StealthWriter, in as few runs as the
     plan's word limit allows (max_words_per_run, default 4,900; plan limit 5,000).
+
+    single_pass=True (2026-12-01): only the first pass runs. A block that failed is NOT re-run
+    in a small follow-up run (that run replaces the big result on the page, so its sentence
+    alternatives are lost); it is reported in not_humanized_blocks and rides the next big batch.
     StealthWriter model = config stealthwriter.mode (Ghost 5.2 Pro) at Level stealthwriter.level
     (8), both confirmed on the page before the run.
 
@@ -644,7 +648,7 @@ async def humanize_blocks(project: str, blocks_file: str, max_tokens_per_paragra
     # pass 1: whole (or sentences); pass 2: the other mode; pass 3: a block whose placeholders
     # sentence mode lost goes once more in sentence mode inside a BIGGER run ("sentences_big");
     # still lost -> reported as not humanized (G3: never finished by hand)
-    for _pass in range(3 if auto else 1):
+    for _pass in range(3 if auto and not single_pass else 1):
         todo = {i: m for i, m in modes.items() if not _done(i) and m not in tried[i]}
         if not todo:
             break

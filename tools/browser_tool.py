@@ -1297,6 +1297,12 @@ def screenshot_figure(save_path: str, baseline_msg_count: int = 0) -> bool:
                 except Exception:
                     continue
         if best_el and best_area >= _MIN_FIGURE_AREA:
+            # 2026-12-02: clear the system clipboard first, so a stale image the user copied
+            # (e.g. a desktop screenshot) can never be saved as the figure
+            try:
+                pyperclip.copy("")
+            except Exception:
+                pass
             best_el.click(button="right")
             _page.wait_for_timeout(600)
             _page.keyboard.press("ArrowDown")
@@ -1385,6 +1391,10 @@ def _try_copy_button(save_path: str) -> bool:
     # one per message, so the LAST matching button on the page belongs to the
     # most recent (figure) message.  We deliberately avoid 'button[aria-label*="copy"]'
     # to skip "Copy code" buttons inside code blocks.
+    try:  # 2026-12-02: never pick up a stale clipboard image (desktop screenshot) as the figure
+        pyperclip.copy("")
+    except Exception:
+        pass
     clicked = _page.evaluate("""
         () => {
             // Current layout: each turn container holds the user message

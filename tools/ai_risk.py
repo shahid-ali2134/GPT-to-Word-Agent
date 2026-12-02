@@ -438,6 +438,24 @@ def stacked_opening(sentence: str) -> bool:
     # definitions whose main clause is already in the first piece, not a stacked lead-in
     if re.search(r"\bX (?:is|are|denotes|represents|stands for)\b", parts[0]):
         return False
+    # 2026-12-01: "In this case, X is A, Y is B" / "For effective planning, it is essential to ..." /
+    # "For SLA management, the contracts need to be defined, ...": the second piece already holds
+    # the main clause (a finite verb), so nothing is squeezed between the commas. A real stacked
+    # lead-in has a verbless second piece ("To improve X, in this paper, Y is proposed").
+    if re.search(r"\b(?:is|are|was|were|denotes|denote|represents|represent|stands for|counts|"
+                 r"need|needs|must|should|can|may|requires|require|has|have)\b", parts[1]):
+        return False
+    # 2026-12-02: "In the move toward X, a reliable connection between A, B and C must be ...": the
+    # second piece opens the main clause's subject (an article + noun phrase that continues into a
+    # list), so nothing is squeezed between the commas. A real stacked lead-in has a prepositional
+    # or adverbial second piece ("in this paper", "in edge settings").
+    # "In this case, X, Y and Z indicate ...": the second piece is a math symbol of the subject list
+    if re.match(r"\s*X\b", parts[1]):
+        return False
+    if re.match(r"\s*(?:a|an|the|this|these|that|those|each|every|such)\s+\w+", parts[1], re.I) \
+            and not re.match(r"\s*(?:the|this|that)\s+(?:case|paper|work|study|setting|context|chapter|section)\b",
+                             parts[1], re.I):
+        return False
     # the first two comma pieces are both short lead-in clauses (not a list of nouns in the subject)
     return len(parts[0].split()) <= 14 and len(parts[1].split()) <= 8
 
@@ -745,6 +763,11 @@ def apply_alternative(blocks: list, block: int, sentence: str, option: dict, pos
             o_n, s_n, n_n = _num(horig(b) or ""), _num(sentence), _num(new_sent)
             if n_n <= s_n and not ((s_n - n_n) & o_n):
                 probs = [p for p in probs if not p.startswith("numbers changed")]
+            # 2026-12-01 (book3 ch07): an option that PUTS BACK a number of ChatGPT's paragraph that
+            # StealthWriter had dropped ("0.08%") restores the meaning: allowed when every added number
+            # is in ChatGPT's original and no number of ChatGPT's original is dropped.
+            elif (n_n - s_n) <= o_n and not ((s_n - n_n) & o_n):
+                probs = [p for p in probs if not p.startswith("numbers changed")]
         if probs:
             return {"ok": False, "reason": "alternative changes meaning markers: " + "; ".join(probs)}
     elif re.findall(r"\[\d+\]", new_sent) != re.findall(r"\[\d+\]", sentence):
@@ -777,6 +800,10 @@ def apply_alternative(blocks: list, block: int, sentence: str, option: dict, pos
         _o = _num(horig(b) or "")
         mp = [x for x in mp if not (re.search(r"number (\S+): \d+ in the original sentence, 0 in the new",
                                               x) and re.search(r"number (\S+):", x).group(1) not in _o)]
+        # 2026-12-01 (book3 ch07): putting BACK a number of ChatGPT's paragraph that StealthWriter
+        # dropped ("Table 82" -> "as shown below") restores the meaning
+        mp = [x for x in mp if not (re.search(r"number (\S+): 0 in the original sentence, 1 in the new",
+                                              x) and re.search(r"number (\S+):", x).group(1) in _o)]
     if mp:
         return {"ok": False, "reason": "the alternative changes citations/numbers/math: " + "; ".join(mp)}
     b[k] = after

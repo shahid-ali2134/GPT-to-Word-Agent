@@ -63,7 +63,9 @@ def append_blocks(blocks: list[dict], word_file_path: str) -> str:
             _spacer(doc)
 
     doc.save(word_file_path)
-    if needs_com:
+    # 2026-12-02: BOOKDEV_SKIP_WORD_COM=1 skips the hidden-Word field update (it hangs on the
+    # 84+ MB book3 file); refresh caption numbers afterwards with work/seq_renumber.py.
+    if needs_com and os.environ.get("BOOKDEV_SKIP_WORD_COM") != "1":
         wt._update_word_fields(word_file_path)
     return f"wrote {len(blocks)} block(s)"
 

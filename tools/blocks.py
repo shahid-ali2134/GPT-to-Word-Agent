@@ -283,7 +283,8 @@ def _attach_figure_caption(blocks: list[dict], number: int, caption: str):
 # ── Validation ────────────────────────────────────────────────────────────────
 
 _CHATTER_RE = re.compile(
-    r"let me know|shall i continue|would you like|is now complete|here is (?:the|section)|"
+    # \b: "there is the need" is prose, not "here is the" chatter (book3 ch06, 2026-12-01)
+    r"let me know|shall i continue|would you like|is now complete|\bhere is (?:the|section)\b|"
     r"continue to the next section|as an ai\b|i hope this|feel free to|"
     r"\[section_workflow_complete\]|^(?:certainly|sure|absolutely)[!,.]",
     re.I,

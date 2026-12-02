@@ -247,6 +247,73 @@ def _open_humanizer_if_logged_in(page: Page, progress=None) -> bool:
     return False
 
 
+_SW_LOGIN_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                              "bookdev", "sw_login.json")
+
+
+def _auto_login(page: Page, progress=None) -> bool:
+    """Fill StealthWriter's sign-in form from bookdev/sw_login.json, if present.
+
+    The file is deleted after a successful login (the browser session is saved in
+    browser_state.json instead), so the password is never kept on disk longer than needed.
+    Returns True once the humanizer is reachable."""
+    if not os.path.exists(_SW_LOGIN_FILE):
+        return False
+    try:
+        with open(_SW_LOGIN_FILE, encoding="utf-8") as f:
+            cred = json.load(f)
+        email, password = cred.get("email", ""), cred.get("password", "")
+    except Exception as e:
+        _report(progress, f"StealthWriter auto-login: could not read sw_login.json ({e}).")
+        return False
+    if not email or not password:
+        return False
+    _report(progress, "StealthWriter login form: typing the saved email and password.")
+    try:
+        login_url = _stealthwriter_config().get("login_url", "https://app.stealthwriter.ai/auth/sign-in")
+        email_box = page.locator("input[type=email], input[name*=email i], input[autocomplete=username]")
+        if not (email_box.count() and email_box.first.is_visible()):
+            page.goto(login_url, wait_until="domcontentloaded", timeout=45_000)
+            page.wait_for_timeout(2_000)
+            email_box = page.locator("input[type=email], input[name*=email i], input[autocomplete=username]")
+        email_box.first.fill(email, timeout=15_000)
+        pw_box = page.locator("input[type=password]")
+        if not (pw_box.count() and pw_box.first.is_visible()):
+            # two-step forms: email first, then "Continue"
+            page.get_by_role("button", name=re.compile(r"continue|next", re.I)).first.click(timeout=10_000)
+            page.wait_for_timeout(2_000)
+        pw_box.first.fill(password, timeout=15_000)
+        btn = page.get_by_role("button", name=re.compile(r"^\s*(sign in|log in|login|continue)\s*$", re.I))
+        if btn.count():
+            btn.first.click(timeout=10_000)
+        else:
+            pw_box.first.press("Enter")
+        page.wait_for_load_state("domcontentloaded", timeout=45_000)
+    except Exception as e:
+        _report(progress, f"StealthWriter auto-login failed while typing: {type(e).__name__}: {str(e)[:150]}")
+        try:
+            page.screenshot(path=os.path.join(os.path.dirname(_SW_LOGIN_FILE), "sw_fail_login.png"))
+        except Exception:
+            pass
+        return False
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        if _humanizer_ready(page) or _open_humanizer_if_logged_in(page, progress):
+            _report(progress, "StealthWriter auto-login succeeded.")
+            try:
+                os.remove(_SW_LOGIN_FILE)
+            except OSError:
+                pass
+            return True
+        page.wait_for_timeout(1_000)
+    _report(progress, "StealthWriter auto-login: still no humanizer after signing in (wrong password or extra check).")
+    try:
+        page.screenshot(path=os.path.join(os.path.dirname(_SW_LOGIN_FILE), "sw_fail_login.png"))
+    except Exception:
+        pass
+    return False
+
+
 def _wait_for_login_if_needed(page: Page, progress=None):
     # SW UI 2026-11: the logged-in dashboard has a "Sign In" link in its footer, so
     # check for the humanizer controls BEFORE following any sign-in link.
@@ -265,6 +332,12 @@ def _wait_for_login_if_needed(page: Page, progress=None):
 
     # Signing in from the landing page lands a logged-in account on /dashboard.
     if _humanizer_ready(page) or _open_humanizer_if_logged_in(page, progress):
+        save_browser_state()
+        return
+
+    # User 2026-12-01 (away from the PC): type the login ourselves when the owner has
+    # handed over credentials in bookdev/sw_login.json ({"email": ..., "password": ...}).
+    if _auto_login(page, progress):
         save_browser_state()
         return
 

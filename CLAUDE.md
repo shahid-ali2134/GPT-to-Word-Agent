@@ -39,6 +39,18 @@ Source: `..\Research Paper Writer Bott\CLAUDE.md` "POST-HUMANIZE RULES (STRICT)"
   it goes into the next big run. A failed block is never finished by hand. Captions never change.
 - Report to the user in natural language, not AUTO-FIX REPORT dumps.
 
+## NEVER BURN HUMANIZATIONS (user via Jarvis, 2026-12-01 17:53; STRICT, permanent)
+Use StealthWriter humanizations in an optimized way: no blind retries, no looping re-runs on one
+block (chapter 5 block 15 was re-run 4 times: never again), no hand fixes. A meaning problem is
+fixed only with a GREEN `stealthwriter_alternatives` option. If that fails: re-humanize the whole
+unit ONCE, or ask the user. A checker false positive (e.g. "nine" vs "9", "[0,1]" vs "zero and
+one") is fixed in the checker, not in the text and not with re-runs. Post the humanizations-left
+count in plain words after each unit.
+LEFTOVER LINES RIDE THE NEXT BATCH (user, 2026-12-01 18:36): when only one or a few sentences or
+paragraphs are still wrong, never spend a separate run on them and never stop to ask: carry them
+into the next big StealthWriter batch, whatever it is (the next part or the next chapter), and
+fix them from that result. Once a run is made, keep its result.
+
 ## CODE LISTINGS (user, 2026-10-19; every book)
 ChatGPT's code goes to Word as a `code` block (Consolas, gray shaded box, thin border) exactly as
 written: never humanized, reworded or AI-scanned. Checked for correctness like equations.

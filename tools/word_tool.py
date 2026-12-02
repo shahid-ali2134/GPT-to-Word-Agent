@@ -645,9 +645,23 @@ def _get_word_app():
         _word_app = win32com.client.DispatchEx("Word.Application")
         _word_app.Visible = False
         _word_app.DisplayAlerts = 0   # wdAlertsNone — suppress all dialogs
+        # 2026-12-02: quit the hidden Word when this Python process exits; short-lived
+        # helper processes (work/mcp_cli.py) left one WINWORD.EXE each behind
+        import atexit  # noqa: PLC0415
+        atexit.register(_quit_word_app)
     except Exception:
         return None
     return _word_app
+
+
+def _quit_word_app() -> None:
+    global _word_app
+    try:
+        if _word_app is not None:
+            _word_app.Quit(0)
+    except Exception:
+        pass
+    _word_app = None
 
 
 _RPC_E_CALL_REJECTED  = -2147418111   # Word is busy — retryable
@@ -814,6 +828,10 @@ def append_blocks_to_word(blocks: list[Block], word_file_path: str) -> str:
     # figures/tables produce SEQ caption fields; equations may produce PENDING_EQ
     # markers.  Plain body/heading sections never need COM and are skipped.
     _COM_TYPES = {"figure", "figure_caption", "table", "table_caption", "equation"}
+    # 2026-12-02: BOOKDEV_SKIP_WORD_COM=1 skips the hidden-Word step (it hung 36+ minutes on the
+    # 84 MB book3 file); the caller then refreshes caption numbers with work/seq_renumber.py.
+    if os.environ.get("BOOKDEV_SKIP_WORD_COM") == "1":
+        return f"OK: wrote {len(blocks)} block(s) to '{word_file_path}' (Word field update skipped)"
     if any(b.block_type in _COM_TYPES for b in blocks):
         _update_word_fields(word_file_path)
 

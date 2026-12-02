@@ -213,11 +213,30 @@ def fix(text, original=""):
                         "stealthwriter_alternatives option without it (choose=), never by hand"
                         % ", ".join(sorted(set(fp))))
     if original:
-        num = lambda s: sorted(re.findall(r"(?<![\w.])\d+(?:[.,]\d+)*%?", _PROTECT.sub(" ", s)))
+        # an interval such as "[0,1]" or "(0, 1)" holds two numbers, not the one number "0,1"
+        # (book3 ch05, 2026-12-01: "between 0 and 1" -> "[0,1]" was blocked as a meaning change)
+        _iv = lambda s: re.sub(r"([\[(])\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*([\])])", r"\1\2 \3\4", s)
+        num = lambda s: sorted(re.findall(r"(?<![\w.])\d+(?:[.,]\d+)*%?", _iv(_PROTECT.sub(" ", s))))
         a, b = num(original), num(t)
         # a number merely repeated (e.g. "90%" written twice) is not a meaning change (capconf r16,
         # 2026-11-17: "lost [], new []" blocked a correct sentence): only lost or new values count
+        # "85.74" -> "85.74%" (or back) is the same value with a unit sign (book3 ch13, 2026-12-02)
+        a = [x.rstrip("%") for x in a]; b = [x.rstrip("%") for x in b]
         lost = sorted(set(a) - set(b)); added = sorted(set(b) - set(a))
+        # the same number written as a word on the other side ("9" -> "nine", "zero and one" ->
+        # "0 and 1", "one-half" -> "0.5" or "1/2") is not a meaning change (user 2026-12-01: fix
+        # checker false positives in the checker, never with re-runs or hand edits)
+        _w = {"0": ["zero"], "1": ["one", "a single"], "2": ["two", "half"], "3": ["three"],
+              "4": ["four"], "5": ["five"], "6": ["six"], "7": ["seven"], "8": ["eight"], "9": ["nine"],
+              "10": ["ten"], "11": ["eleven"], "12": ["twelve"], "15": ["fifteen"], "20": ["twenty"],
+              "0.5": ["one-half", "one half", "half"], "50%": ["half"]}
+        # "positive" / "nonzero" / "nonnegative" -> "greater than 0" is the same statement
+        for _k in ("positive", "nonzero", "non-zero", "nonnegative", "non-negative", "empty"):
+            _w["0"].append(_k)
+        _has = lambda s, d: any(re.search(r"\b%s\b" % re.escape(w), s, re.I) for w in _w.get(d, []))
+        _p_o, _p_t = _PROTECT.sub(" ", original), _PROTECT.sub(" ", t)
+        lost = [d for d in lost if not _has(_p_t, d)]
+        added = [d for d in added if not _has(_p_o, d)]
         if lost or added:
             problems.append("numbers changed by StealthWriter (MEANING): lost %s, new %s" % (lost[:6], added[:6]))
         ca = re.findall(r"\[\d+\]", original); cb = re.findall(r"\[\d+\]", t)
