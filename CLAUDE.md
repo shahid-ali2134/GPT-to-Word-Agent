@@ -127,6 +127,12 @@ The user should never have to ask for status. Without being asked, send via `boo
    (login, quota, locked file), followed by ✅ RESOLVED once it is fixed.
 4. Keep both Monitors armed (Nexus `sh bookdev_watch.sh`; re-arm on every expiry).
 
+## ALWAYS PUSH CHANGES AND RULES (user via Nexus, 2026-12-02 21:27; every session)
+"Always push all your latest changes and rules to repo!" After every tool/script fix, new
+helper, or rule change (CLAUDE.md, skills, agents, writer_common, brief), commit and push to
+origin main at once. .gitignore keeps book content, Word files, backups, ledgers and config out;
+never commit config.json or its .bak copies, .env or browser state.
+
 ## Repo notes
 - `.git` belongs to another Windows user: run git as
   `git -c "safe.directory=F:/Upwork/Portfolio Projects/AI Agents & LLM Systems/GPT to Word Agent" ...`.
