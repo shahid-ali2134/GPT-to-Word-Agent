@@ -1409,7 +1409,8 @@ async def docx_restore(project: str, backup_file: str) -> dict:
     p = _project(project)
     src = _path(p, backup_file)
     if not os.path.exists(src):
-        files = sorted(os.listdir(os.path.join(p["dir"], "backups")))
+        bdir = os.path.join(p["dir"], "backups")
+        files = sorted(os.listdir(bdir), key=lambda f: os.path.getmtime(os.path.join(bdir, f)))
         return {"ok": False, "message": "Backup not found.", "available": files[-10:]}
     word = p["word_file_path"]
     safety = docx_writer.backup(word, os.path.join(p["dir"], "backups"))

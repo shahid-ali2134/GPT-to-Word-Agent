@@ -258,10 +258,15 @@ def backup(word_file_path: str, backup_dir: str, keep: int = 15) -> str | None:
     if not os.path.exists(word_file_path):
         return None
     os.makedirs(backup_dir, exist_ok=True)
-    stem = os.path.splitext(os.path.basename(word_file_path))[0][:40]
-    dest = os.path.join(backup_dir, f"{time.strftime('%Y%m%d-%H%M%S')}_{stem}.docx")
+    # User (Nexus, 2026-12-03): every backup/copy file name starts with "Backup <book title>".
+    stem = os.path.splitext(os.path.basename(word_file_path))[0][:60].rstrip()
+    dest = os.path.join(backup_dir, f"Backup {stem} ({time.strftime('%Y-%m-%d %H-%M-%S')}).docx")
     shutil.copy2(word_file_path, dest)
-    olds = sorted(f for f in os.listdir(backup_dir) if f.endswith(".docx"))
+    os.utime(dest, None)  # mtime = backup time, so pruning keeps the newest backups
+    # Prune only automatic backups; named manual backups (notes, original template) are kept.
+    auto = re.compile(r"^Backup .+ \(\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}\)\.docx$")
+    olds = sorted((f for f in os.listdir(backup_dir) if auto.match(f)),
+                  key=lambda f: os.path.getmtime(os.path.join(backup_dir, f)))
     for f in olds[:-keep]:
         os.remove(os.path.join(backup_dir, f))
     return dest

@@ -133,6 +133,11 @@ helper, or rule change (CLAUDE.md, skills, agents, writer_common, brief), commit
 origin main at once. .gitignore keeps book content, Word files, backups, ledgers and config out;
 never commit config.json or its .bak copies, .env or browser state.
 
+## BACKUP / COPY FILE NAMES (user via Nexus, 2026-12-03; every book)
+Every backup or copy of a book file starts with "Backup " or "Copy " followed by the book title,
+then a note/date in brackets: "Backup <title> (2026-12-04 14-05-00).docx", never a date or code
+first. `docx_writer.backup` does this; hand-made backups follow the same pattern.
+
 ## Repo notes
 - `.git` belongs to another Windows user: run git as
   `git -c "safe.directory=F:/Upwork/Portfolio Projects/AI Agents & LLM Systems/GPT to Word Agent" ...`.
